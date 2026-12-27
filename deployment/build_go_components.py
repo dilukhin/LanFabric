@@ -26,9 +26,10 @@ def pinned_libc(directory):
     (lists / "partial").mkdir(parents=True)
     apt = ["apt-get", "-o", "Dir::Etc::sourcelist=" + str(sources),
            "-o", "Dir::Etc::sourceparts=-", "-o", "Dir::State::lists=" + str(lists),
+           "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=",
            "-o", "APT::Update::Error-Mode=any", "-o", "Acquire::Languages=none"]
     run(apt + ["update"], directory)
-    run(apt + ["download", "libc6-dev:amd64/noble-updates"], directory)
+    run(apt + ["download", "libc6-dev:amd64=2.39-0ubuntu8.9"], directory)
     package, = directory.glob("libc6-dev_*_amd64.deb")
     version = subprocess.check_output(["dpkg-deb", "-f", str(package), "Version"], text=True).strip()
     run(["dpkg-deb", "-x", str(package), str(directory / "root")], directory)
