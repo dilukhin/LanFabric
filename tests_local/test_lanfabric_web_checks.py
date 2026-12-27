@@ -103,6 +103,39 @@ class StorageTests(unittest.TestCase):
             copy.assert_not_called()
 
 
+class AdminRightsTests(unittest.TestCase):
+    def test_init_does_not_grant_persistent_sudo_on_error(self):
+        args = SimpleNamespace(no_amnezia=False, ssh_tty=False)
+        with patch.object(cli, "exec_remote", side_effect=["ok", RuntimeError("связь")]) as remote, \
+                patch.object(cli, "write_sudoers_file") as write, patch.object(cli, "copy_server_module") as copy:
+            with self.assertRaisesRegex(RuntimeError, "не выдаёт"):
+                cli.cmd_init(args)
+            self.assertEqual(remote.call_count, 2)
+            self.assertFalse(args.ssh_tty)
+            write.assert_not_called()
+            copy.assert_not_called()
+
+    def test_temporary_sudo_cleaned_if_probe_fails(self):
+        args = SimpleNamespace(user="donpedro", host="198.51.100.42")
+        with patch.object(cli, "write_sudoers_file") as write, \
+                patch.object(cli, "exec_remote", side_effect=KeyboardInterrupt), \
+                patch.object(cli, "cleanup_temporary_sudo_trust") as cleanup:
+            with self.assertRaises(KeyboardInterrupt):
+                cli.setup_temporary_sudo_trust(args, "abc")
+            cleanup.assert_called_once_with(args, write.call_args.args[1])
+
+    def test_local_temporary_key_removed_on_lost_connection(self):
+        args = SimpleNamespace(user="donpedro", host="198.51.100.42", auth="password", key=None)
+        with patch.object(cli, "create_temp_keypair", return_value=("tmp", "key", "pub")), \
+                patch.object(cli, "read_public_key_line", return_value="sample"), \
+                patch.object(cli, "add_temporary_authorized_key_line", side_effect=RuntimeError("обрыв")), \
+                patch.object(cli, "delete_temp_keypair") as remove:
+            with self.assertRaisesRegex(RuntimeError, "обрыв"):
+                cli.setup_temporary_ssh_trust(args, "abc")
+            remove.assert_called_once_with("tmp")
+            self.assertEqual(args.auth, "password")
+
+
 class RecoveryTests(unittest.TestCase):
     def test_sync_interruption_or_secondary_failure_keeps_first_error(self):
         for error in (KeyboardInterrupt(), RuntimeError("проверка")):

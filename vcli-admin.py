@@ -881,7 +881,12 @@ def setup_temporary_sudo_trust(args, nonce):
     path = f"/etc/sudoers.d/lanfabric-temp-{safe_user}-{nonce}"
     log.info("Настройка временного sudo trust LanFabric")
     write_sudoers_file(args, path, marker, use_tty=True)
-    exec_remote(args, ["sudo", "-n", "true"], stream_output=False)
+    try:
+        exec_remote(args, ["sudo", "-n", "true"], stream_output=False)
+    except (Exception, KeyboardInterrupt):
+        # Внешний блок finally ещё не получил путь созданного файла.
+        cleanup_temporary_sudo_trust(args, path)
+        raise
     return path
 
 
@@ -1022,8 +1027,14 @@ def setup_temporary_ssh_trust(args, nonce):
     temp_dir, private_key, public_key = create_temp_keypair(marker)
     original_auth = args.auth
     original_key = args.key
-    key_line = read_public_key_line(public_key, marker)
-    client_ip = add_temporary_authorized_key_line(args, key_line)
+    try:
+        key_line = read_public_key_line(public_key, marker)
+        client_ip = add_temporary_authorized_key_line(args, key_line)
+    except (Exception, KeyboardInterrupt):
+        # При обрыве связи наличие удалённой записи неизвестно.
+        delete_temp_keypair(temp_dir)
+        log.warning("Проверьте наличие временной записи SSH на сервере перед повтором")
+        raise
     if client_ip:
         log.info(f"IP клиента по данным SSH-сервера: {client_ip}")
     else:
@@ -1091,25 +1102,16 @@ def temporary_password_session_if_needed(args):
 
 
 def ensure_sudo_nopasswd(args):
-    """Проверяет sudo без пароля или выполняет явную разовую настройку через TTY."""
+    """Проверяет уже предоставленные права без изменения постоянного доверия."""
     log.info("Проверка прав sudo...")
     try:
         exec_remote(args, ["sudo", "-n", "true"], stream_output=False, timeout=10)
-        log.info("Доступ к sudo без пароля подтверждён.")
-        return
-    except RuntimeError:
-        pass
-
-    log.warning("Требуется пароль sudo. Будет выполнена настройка sudoers через интерактивный TTY")
-    marker = "# " + lanfabric_marker("lanfabric-trust-sudo", args, uuid.uuid4().hex[:12])
-    try:
-        write_sudoers_file(args, "/etc/sudoers.d/vpn-admin", marker, use_tty=True)
-        exec_remote(args, ["sudo", "-n", "true"], stream_output=False, timeout=10)
-        log.info("Настройка sudoers завершена. Пароль sudo больше не потребуется.")
-    except RuntimeError as e:
-        log.error(f"Не удалось настроить sudo автоматически: {e}")
-        log.info("Включён режим интерактивного ввода пароля (--tty) для текущей сессии.")
-        args.ssh_tty = True
+    except RuntimeError as error:
+        raise RuntimeError(
+            "Не удалось подтвердить sudo без пароля. Проверьте SSH и права администратора. "
+            "Команда init не выдаёт постоянных прав."
+        ) from error
+    log.info("Доступ к sudo без пароля подтверждён.")
 
 
 def cmd_trust(args):
@@ -1167,7 +1169,7 @@ def cmd_init(args):
     except Exception as e:
         raise RuntimeError(f"Не удалось подключиться: {e}")
         
-    # Автоматическая настройка прав до выполнения системных команд
+    # Ошибка проверки не даёт разрешения изменить sudoers.
     ensure_sudo_nopasswd(args)
         
     # Сбой чтения версии не разрешает заменять существующий каталог.
