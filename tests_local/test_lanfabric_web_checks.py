@@ -258,7 +258,8 @@ class TransportTests(unittest.TestCase):
             if os.name == "nt":
                 # Проверяем результат после атомарной замены независимо от кода записи.
                 result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                    "$a=Get-Acl -LiteralPath 'alice.conf'; if (!$a.AreAccessRulesProtected) {exit 2}; "
+                    "$ErrorActionPreference='Stop'; $a=[IO.File]::GetAccessControl([IO.Path]::Combine($PWD.Path, 'alice.conf')); "
+                    "if (!$a.AreAccessRulesProtected) {exit 2}; "
                     "$r=$a.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]); "
                     "if ($r.Count -ne 2) {exit 3}; foreach ($i in $r) {"
                     "if ($i.IsInherited -or $i.IdentityReference.Value -notin @('S-1-3-4','S-1-5-18')) {exit 4}}"],
