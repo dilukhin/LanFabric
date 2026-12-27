@@ -72,6 +72,8 @@ class TestInitDirectories(unittest.TestCase):
     def test_ensure_dirs_creates_state_and_wireguard_directories(self):
         state_dir = Mock()
         wireguard_dir = Mock()
+        for directory in (state_dir, wireguard_dir):
+            directory.is_symlink.return_value = False
         with patch.object(srv, "Path", side_effect=[state_dir, wireguard_dir]) as path_mock:
             srv.ensure_dirs()
 

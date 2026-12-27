@@ -1150,6 +1150,14 @@ def cleanup_go_stale_socket():
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
         raise RuntimeError("Оставшийся сокет Go не доказан как собственный и мёртвый; очистка запрещена") from None
 
+def reclose_after_failure():
+    """Пытается закрыть трафик, сохраняя первоначальную ошибку операции."""
+    try:
+        close_firewall_guard(persist=True)
+    except Exception as cleanup_error:
+        log.error(f"Не удалось подтвердить запрет трафика после отказа: {cleanup_error}")
+
+
 def go_restore_locked():
     """Полная конфигурация применяется после каждого нового процесса, без новых ключей."""
     errors = state_permission_errors()
@@ -1191,8 +1199,8 @@ def go_restore_locked():
         open_firewall_guard()
         _verify_awg_ready(snapshot)
         run_cmd("netfilter-persistent save")
-    except Exception:
-        close_firewall_guard(persist=True)
+    except BaseException:
+        reclose_after_failure()
         raise
 
 def go_lifecycle(action):
@@ -1539,18 +1547,29 @@ def read_server_key_material(backend):
         raise RuntimeError("Сохранённые приватный и публичный ключи сервера не соответствуют друг другу")
     return priv, pub
 
+def profile_filename(name):
+    """Не допускает пути, управляющие символы и специальные имена Windows."""
+    if (
+        not isinstance(name, str) or not name or len(name.encode("utf-8")) > 220
+        or name in (".", "..") or name.endswith((" ", "."))
+        or re.search(r'[\\/:<>"|?*\x00-\x1f\x7f]', name)
+        or re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", name)
+    ):
+        raise RuntimeError("Имя учётной записи нельзя использовать как имя файла конфигурации")
+    return f"{name}.conf"
+
+
 def validate_user_rows(rows, wg_bin):
     """Проверяет записи пользователей и соответствие их пар ключей."""
     network = ipaddress.ip_network(VPN_NET)
     seen_ips = set()
     seen_pubkeys = set()
     for row in rows:
-        name = str(row["name"] or "")
+        name = row["name"]
+        profile_filename(name)
         pubkey = str(row["pubkey"] or "")
         privkey = str(row["privkey"] or "")
         ip_text = str(row["ip"] or "")
-        if not name:
-            raise RuntimeError("В БД обнаружена учётная запись без имени")
         if not re.fullmatch(r"[A-Za-z0-9+/]{43}=", pubkey):
             raise RuntimeError(f"Некорректный публичный ключ пользователя {name}")
         if not re.fullmatch(r"[A-Za-z0-9+/]{43}=", privkey):
@@ -1570,7 +1589,7 @@ def validate_user_rows(rows, wg_bin):
         seen_ips.add(ip_text)
         seen_pubkeys.add(pubkey)
         for field in ("admin", "internet", "blocked"):
-            if int(row[field]) not in (0, 1):
+            if type(row[field]) is not int or row[field] not in (0, 1):
                 raise RuntimeError(f"Некорректный флаг {field} у пользователя {name}")
 
 def load_state_snapshot(expected_backend=None):
@@ -2006,14 +2025,15 @@ def _restore_awg_runtime_locked(snapshot):
         open_firewall_guard()
         _verify_awg_ready(snapshot)
         run_cmd("netfilter-persistent save")
-    except Exception as original:
+    except BaseException:
+        reclose_after_failure()
         try:
             if awg_interface_ownership(snapshot) == "owned":
-                run_cmd(f"ip link set down dev {WG_IF}", check=False)
-            close_firewall_guard(persist=True)
+                run_cmd(f"ip link set down dev {WG_IF}")
         except Exception as cleanup_error:
-            log.error(f"Аварийная стабилизация также завершилась ошибкой: {cleanup_error}")
-        raise original
+            log.error(f"Не удалось остановить интерфейс после отказа: {cleanup_error}")
+        raise
+
 
 def _sync_awg_runtime_locked(snapshot):
     """Безопасно применяет peers/policy к уже работающему собственному AWG runtime."""
@@ -2029,12 +2049,10 @@ def _sync_awg_runtime_locked(snapshot):
         open_firewall_guard()
         _verify_awg_ready(snapshot)
         run_cmd("netfilter-persistent save")
-    except Exception as original:
-        try:
-            close_firewall_guard(persist=True)
-        except Exception as cleanup_error:
-            log.error(f"Не удалось сохранить закрытый guard после ошибки sync: {cleanup_error}")
-        raise original
+    except BaseException:
+        reclose_after_failure()
+        raise
+
 
 def _stop_awg_runtime_locked():
     identity = load_runtime_identity(expected_backend="awg")
@@ -2179,15 +2197,17 @@ def state_permission_errors():
     """Проверяет доверенную цепочку root entrypoint без исправления состояния."""
     errors = []
     for path_text in (
-        "/", "/opt", REMOTE_DIR,
+        "/", "/opt", REMOTE_DIR, CONF_DIR,
         "/etc", "/etc/systemd", "/etc/systemd/system", WG_DIR,
     ):
         path = Path(path_text)
         try:
-            st = path.stat()
+            st = path.lstat()
         except OSError as e:
             errors.append(f"Не удалось проверить права {path}: {e}")
             continue
+        if not stat.S_ISDIR(st.st_mode):
+            errors.append(f"Ожидался каталог без ссылок: {path}")
         if st.st_uid != 0:
             errors.append(f"Каталог {path} не принадлежит root")
         if st.st_mode & 0o022:
@@ -2198,13 +2218,15 @@ def state_permission_errors():
         AWG_PARAMS_PATH, f"{WG_DIR}/{WG_IF}.private", LISTEN_PORT_PATH,
     ):
         path = Path(path_text)
-        if path_text == LISTEN_PORT_PATH and not path.exists():
+        if path_text == LISTEN_PORT_PATH and not os.path.lexists(path):
             continue  # прежнее состояние без файла порта поддерживается
         try:
-            st = path.stat()
+            st = path.lstat()
         except OSError as e:
             errors.append(f"Не удалось проверить защищённый файл {path}: {e}")
             continue
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            errors.append(f"Ожидался обычный файл без ссылок: {path}")
         if st.st_uid != 0:
             errors.append(f"Файл {path} не принадлежит root")
         if st.st_mode & 0o077:
@@ -2404,7 +2426,20 @@ def init_db(create=False, read_only=False):
         raise RuntimeError("Нельзя одновременно создавать БД и открывать её только для чтения")
     if not os.path.exists(DB_PATH) and not create:
         raise RuntimeError(f"База данных отсутствует: {DB_PATH}. Автоматическое создание запрещено")
-    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True) if read_only else sqlite3.connect(DB_PATH)
+    path = Path(DB_PATH)
+    if path.parent.is_symlink():
+        raise RuntimeError("Каталог базы данных не должен быть ссылкой")
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        entry = Path(str(DB_PATH) + suffix)
+        if os.path.lexists(entry):
+            info = entry.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RuntimeError("База данных и её журналы должны быть обычными файлами без ссылок")
+    if create and not os.path.lexists(path):
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    # mode=rw не создаёт новую БД даже при потере файла между проверками.
+    mode = "ro" if read_only else "rw"
+    conn = sqlite3.connect(path.absolute().as_uri() + "?mode=" + mode, uri=True)
     conn.row_factory = sqlite3.Row
     if create:
         conn.execute("""
@@ -2445,22 +2480,26 @@ def allocate_ip(conn):
 def ensure_dirs():
     """Создаёт необходимые директории."""
     conf_dir = Path(CONF_DIR)
+    wg_dir = Path(WG_DIR)
+    if conf_dir.is_symlink() or wg_dir.is_symlink():
+        raise RuntimeError("Каталог состояния не должен быть ссылкой")
     conf_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     conf_dir.chmod(0o700)
-    wg_dir = Path(WG_DIR)
     wg_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     wg_dir.chmod(0o700)
 
 def ensure_state_permissions():
     """Закрепляет root-only границу кода и состояния перед запуском root-службы."""
     for directory in (Path(REMOTE_DIR), Path(CONF_DIR), Path(WG_DIR)):
+        if directory.is_symlink():
+            raise RuntimeError("Каталог состояния не должен быть ссылкой")
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chown(directory, 0, 0)
         directory.chmod(0o700)
 
     protected_files = [
         Path(REMOTE_DIR) / "vsrv-admin.py",
-        Path(DB_PATH),
+        *(Path(str(DB_PATH) + suffix) for suffix in ("", "-journal", "-wal", "-shm")),
         Path(BACKEND_PATH),
         Path(AWG_PARAMS_PATH),
         Path(LISTEN_PORT_PATH),
@@ -2468,8 +2507,12 @@ def ensure_state_permissions():
         Path(WG_DIR) / f"{WG_IF}.private",
         Path(WG_DIR) / f"{WG_IF}.setconf",
     ]
+    protected_files.extend(Path(CONF_DIR).glob("*.conf"))
     for path in protected_files:
-        if path.exists():
+        if os.path.lexists(path):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RuntimeError("Защищённый файл состояния не должен быть ссылкой")
             os.chown(path, 0, 0)
             path.chmod(0o600)
 
@@ -2478,10 +2521,6 @@ def ensure_state_permissions():
         os.chown(public_key, 0, 0)
         public_key.chmod(0o644)
 
-    for cfg in Path(CONF_DIR).glob("*.conf"):
-        if cfg.is_file():
-            os.chown(cfg, 0, 0)
-            cfg.chmod(0o600)
 
 def cmd_init(args):
     """Инициализация сервера, установка пакетов, настройка интерфейса."""
@@ -2899,11 +2938,22 @@ AllowedIPs = {allowed_ips}
 PersistentKeepalive = 25
 """
 
+def checked_profile_path(name):
+    """Отказывает до изменения БД при небезопасном назначении."""
+    target = Path(CONF_DIR) / profile_filename(name)
+    if target.parent.is_symlink() or target.parent.parent.is_symlink():
+        raise RuntimeError("Каталог профилей не должен быть ссылкой")
+    if os.path.lexists(target):
+        info = target.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError("Для профиля нужен обычный файл без ссылок")
+    return target
+
+
 def write_client_config(row):
-    """Сохраняет клиентский конфиг на сервере."""
-    cfg_path = Path(f"{CONF_DIR}/{row['name']}.conf")
-    cfg_path.write_text(build_client_config(row))
-    cfg_path.chmod(0o600)
+    """Публикует только целый профиль с закрытыми правами."""
+    cfg_path = checked_profile_path(row["name"])
+    atomic_root_bytes(cfg_path, build_client_config(row).encode("utf-8"), mode=0o600)
     return cfg_path
 
 def cmd_backend():
@@ -2913,6 +2963,7 @@ def cmd_backend():
 
 def cmd_config(args):
     """Выводит клиентский конфиг в stdout для безопасного скачивания через sudo."""
+    profile_filename(args.name)
     conn = init_db(read_only=True)
     row = conn.execute("SELECT * FROM users WHERE name=?", (args.name,)).fetchone()
     if not row:
@@ -2922,6 +2973,7 @@ def cmd_config(args):
 
 def cmd_add(args):
     """Добавление учётной записи."""
+    checked_profile_path(args.name)
     conn = init_db()
     if conn.execute("SELECT 1 FROM users WHERE name=?", (args.name,)).fetchone():
         raise RuntimeError(f"Учётная запись '{args.name}' уже существует")
@@ -2996,6 +3048,14 @@ def cmd_edit(args):
     log.info("Параметры учётной записи обновлены")
     add_advice("Выполните sync для применения сетевых правил. Если менялся интернет-доступ, заново скачайте config <имя>")
 
+def guard_before_revocation():
+    """Не допускает работу старых разрешений после фиксации отзыва в БД."""
+    snapshot = load_state_snapshot(expected_backend="awg")
+    if awg_interface_ownership(snapshot) != "owned":
+        raise RuntimeError("Отзыв требует подтверждённого интерфейса LanFabric. БД не изменена")
+    close_firewall_guard(persist=True)
+
+
 def cmd_block(args):
     """Блокировка учётки с fail-closed применением для AWG."""
     conn = init_db()
@@ -3004,11 +3064,8 @@ def cmd_block(args):
         raise RuntimeError(f"Учётная запись '{args.name}' не найдена")
     pub, ip, internet = user
     backend = require_backend()
-    if backend == "awg" and get_implementation(backend) == "go":
-        snapshot = load_state_snapshot(expected_backend="awg")
-        if awg_interface_ownership(snapshot) != "owned":
-            raise RuntimeError("Блокировка Go требует подтверждённого собственного интерфейса; БД не изменена")
-        close_firewall_guard(persist=True)
+    if backend == "awg":
+        guard_before_revocation()
     conn.execute("UPDATE users SET blocked=1 WHERE name=?", (args.name,))
     conn.commit()
 
@@ -3027,21 +3084,18 @@ def cmd_delete(args):
     """Удаление учётки с подтверждением и безопасным применением для AWG."""
     if args.confirm != args.name:
         raise RuntimeError("Подтверждение удаления не совпадает с именем учётной записи")
+    cfg = checked_profile_path(args.name)
     conn = init_db()
     user = conn.execute("SELECT pubkey, ip FROM users WHERE name=?", (args.name,)).fetchone()
     if not user:
         raise RuntimeError(f"Учётная запись '{args.name}' не найдена")
     pub, ip = user
     backend = require_backend()
-    if backend == "awg" and get_implementation(backend) == "go":
-        snapshot = load_state_snapshot(expected_backend="awg")
-        if awg_interface_ownership(snapshot) != "owned":
-            raise RuntimeError("Удаление участника Go требует подтверждённого собственного интерфейса; БД не изменена")
-        close_firewall_guard(persist=True)
+    if backend == "awg":
+        guard_before_revocation()
     conn.execute("DELETE FROM users WHERE name=?", (args.name,))
     conn.commit()
 
-    cfg = Path(f"{CONF_DIR}/{args.name}.conf")
     if cfg.exists():
         cfg.unlink()
 
@@ -3084,6 +3138,9 @@ def _run_internal_install_module(argv):
         raise RuntimeError("Некорректный ожидаемый SHA-256")
     if not re.fullmatch(r"\d+\.\d+\.\d+", args.version):
         raise RuntimeError("Некорректная ожидаемая версия")
+
+    if tuple(map(int, args.version.split("."))) < tuple(map(int, __version__.split("."))):
+        raise RuntimeError("Понижение версии серверного модуля запрещено")
 
     source = Path(args.source)
     if source.parent != Path("/tmp") or not re.fullmatch(r"lanfabric-vsrv-[0-9a-f]{32}\.py", source.name):

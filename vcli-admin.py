@@ -406,9 +406,19 @@ def try_cleanup_stale_temporary_sudo_trust(args):
     except Exception as e:
         log.warning(f"Не удалось выполнить фоновую очистку временных sudoers LanFabric: {e}")
 
+def reject_downgrade(remote_version):
+    """Не передаёт серверу заведомо более старую версию."""
+    if parse_version(remote_version) > parse_version(__version__):
+        raise VersionMismatchError(
+            f"Сервер {remote_version} новее клиента {__version__}. Понижение версии запрещено.",
+            ["Обновите оба файла LanFabric на компьютере администратора."],
+        )
+
+
 def ensure_remote_version_compatible(args):
     """Запрещает работу с сервером при несовместимых версиях модулей."""
     remote_ver = get_remote_version(args)
+    reject_downgrade(remote_ver)
     state = compare_versions(__version__, remote_ver)
     if state == "equal":
         try_cleanup_stale_temporary_sudo_trust(args)
@@ -526,6 +536,8 @@ finally:
 
 def copy_server_module(args, remote_version=None):
     """Проверяет staged-файл и атомарно устанавливает серверный модуль."""
+    if remote_version is not None:
+        reject_downgrade(remote_version)
     local_path = local_server_module_path()
     local_data = Path(local_path).read_bytes()
     local_sha256 = hashlib.sha256(local_data).hexdigest()
@@ -1120,21 +1132,15 @@ def cmd_init(args):
     # Автоматическая настройка прав до выполнения системных команд
     ensure_sudo_nopasswd(args)
         
-    need_copy = True
-    remote_ver = None
-    try:
-        # Получаем версию из серверного модуля через его встроенный --version
-        out = exec_remote(args, ["sudo", "python3", REMOTE_SCRIPT, "--version"], stream_output=False, force_no_debug=True)
-        remote_ver = extract_remote_version(out) if out else None
-        if remote_ver == __version__:
-            log.info(f"Версия серверного модуля совпадает ({__version__}). Копирование не требуется.")
-            need_copy = False
-        elif remote_ver:
-            log.warning(f"На сервере версия {remote_ver}, ожидается {__version__}. Будет замена.")
-    except RuntimeError:
-        pass  # Файл или модуль не найден — продолжим установку
-        
-    if need_copy:
+    # Сбой чтения версии не разрешает заменять существующий каталог.
+    probe = "import os; print('exists' if 'vpn-admin' in os.listdir('/opt') else 'absent')"
+    state = exec_remote(args, ["python3", "-c", probe], stream_output=False, force_no_debug=True)
+    if state not in ("exists", "absent"):
+        raise RuntimeError("Не удалось проверить наличие каталога LanFabric. Установка остановлена")
+    remote_ver = get_remote_version(args) if state == "exists" else None
+    if remote_ver == __version__:
+        log.info(f"Версия серверного модуля совпадает ({__version__}). Копирование не требуется.")
+    else:
         log.info("Подготовка директорий и копирование серверного модуля")
         copy_server_module(args, remote_version=remote_ver)
     
@@ -1157,8 +1163,9 @@ def cmd_patch(args):
     try:
         remote_ver = get_remote_version(args)
     except RuntimeError as e:
-        raise RuntimeError(f"Не удалось получить версию сервера. Выполните init: {e}")
+        raise RuntimeError(f"Не удалось получить версию сервера. Проверьте доступ и состояние установки: {e}")
 
+    reject_downgrade(remote_ver)
     state = compare_versions(__version__, remote_ver)
     if state == "equal" and not (getattr(args, "reinstall", False) or getattr(args, "components", False)):
         log.info(f"Версии уже совпадают: {__version__}. Patch не требуется")
@@ -1558,7 +1565,8 @@ def adapt_windows_full_tunnel(content):
 def private_config_target(name):
     """Не допускает пути, управляющие символы и специальные имена Windows."""
     if (
-        not name or name in (".", "..") or name.endswith((" ", "."))
+        not isinstance(name, str) or not name or len(name.encode("utf-8")) > 220
+        or name in (".", "..") or name.endswith((" ", "."))
         or re.search(r'[\\/:<>"|?*\x00-\x1f\x7f]', name)
         or re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", name)
     ):
