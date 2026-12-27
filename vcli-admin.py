@@ -1614,6 +1614,38 @@ def private_config_target(name):
     return f"{name}.conf"
 
 
+def check_exported_awg_numbers(interface, modern):
+    """Проверяет границы и совместимость чисел по правилам серверного профиля."""
+    headers = ("H1", "H2", "H3", "H4")
+    timers = ("RekeyAfterTime", "RekeyTimeout", "RejectAfterTime", "KeepaliveTimeout",
+              "MaxHandshakeAttempts", "ContentPaddingAddition")
+    sizes = ("S1", "S2", "S3", "S4") if modern else ("S1", "S2")
+    bounds = {}
+    for key in ("Jc", "Jmin", "Jmax") + sizes + headers + (timers if modern else ()):
+        match = re.fullmatch(r"([0-9]{1,10})(?:-([0-9]{1,10}))?", interface[key])
+        if not match or (match[2] is not None and (not modern or key not in headers + timers)):
+            raise ValueError
+        low, high = int(match[1]), int(match[2] or match[1])
+        maximum = 4294967295 if key in headers else 65535
+        if not low <= high <= maximum:
+            raise ValueError
+        bounds[key] = (low, high)
+    if bounds["Jc"][0] == 0 or bounds["Jmin"] > bounds["Jmax"]:
+        raise ValueError
+    intervals = sorted(bounds[key] for key in headers)
+    if any(left[1] >= right[0] for left, right in zip(intervals, intervals[1:])):
+        raise ValueError
+    if modern:
+        if any(bounds[key][0] < 12 for key in sizes):
+            raise ValueError
+        if any(interface[key] not in ("on", "off") for key in ("RandomTrailers", "DisableCookies")):
+            raise ValueError
+    elif (bounds["Jmin"] == bounds["Jmax"] or bounds["Jmax"][0] > 1280 or bounds["Jc"][0] > 128
+          or bounds["S1"][0] > 1132 or bounds["S2"][0] > 1188 or bounds["S1"][0] + 56 == bounds["S2"][0]
+          or intervals[0][0] < 5 or intervals[-1][1] > 2147483647):
+        raise ValueError
+
+
 def validate_downloaded_config(content, host, backend):
     """Проверяет структуру штатного экспорта до адаптации Windows и записи."""
     sections = {}
@@ -1640,7 +1672,8 @@ def validate_downloaded_config(content, host, backend):
         if peer["AllowedIPs"] not in ("10.8.0.0/24", "0.0.0.0/0") or peer["PersistentKeepalive"] != "25":
             raise ValueError
         address = ipaddress.IPv4Interface(interface["Address"])
-        if (address.network.prefixlen != 32 or address.ip not in ipaddress.IPv4Network("10.8.0.0/24")
+        if (str(address) != interface["Address"] or address.network.prefixlen != 32
+                or address.ip not in ipaddress.IPv4Network("10.8.0.0/24")
                 or not 2 <= address.ip.packed[-1] <= 254 or interface["DNS"] != "8.8.8.8"):
             raise ValueError
         legacy = {"Jc", "Jmin", "Jmax", "S1", "S2", "H1", "H2", "H3", "H4"}
@@ -1650,10 +1683,8 @@ def validate_downloaded_config(content, host, backend):
         extra = interface.keys() - {"PrivateKey", "Address", "DNS"}
         if not ((backend == "awg" and extra in (legacy, modern)) or (backend == "wg" and not extra)):
             raise ValueError
-        for key in extra - {"HeaderProtectionKey"}:
-            pattern = r"on|off" if key in ("RandomTrailers", "DisableCookies") else r"[0-9]{1,10}(?:-[0-9]{1,10})?"
-            if not re.fullmatch(pattern, interface[key]):
-                raise ValueError
+        if backend == "awg":
+            check_exported_awg_numbers(interface, extra == modern)
         keys = [interface["PrivateKey"], peer["PublicKey"]]
         if "HeaderProtectionKey" in interface:
             keys.append(interface["HeaderProtectionKey"])

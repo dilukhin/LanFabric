@@ -2965,10 +2965,18 @@ def cmd_config(args):
     """Выводит клиентский конфиг в stdout для безопасного скачивания через sudo."""
     profile_filename(args.name)
     conn = init_db(read_only=True)
-    row = conn.execute("SELECT * FROM users WHERE name=?", (args.name,)).fetchone()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE name=?", (args.name,)).fetchone()
+    finally:
+        conn.close()
     if not row:
         raise RuntimeError(f"Учётная запись '{args.name}' не найдена")
 
+    backend = require_backend()
+    implementation = get_implementation(backend)
+    if implementation == "go":
+        require_go_components()
+    validate_user_rows([row], backend_tools(backend, implementation))
     sys.stdout.write(build_client_config(row, args.endpoint))
 
 def cmd_add(args):

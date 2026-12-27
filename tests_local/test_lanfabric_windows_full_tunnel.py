@@ -22,7 +22,7 @@ class WindowsFullTunnelTests(unittest.TestCase):
             "PrivateKey = QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=\n"
             "Address = 10.8.0.4/32\nDNS = 8.8.8.8\n"
             "Jc = 3\nJmin = 10\nJmax = 50\nS1 = 1\nS2 = 2\n"
-            "H1 = 1\nH2 = 2\nH3 = 3\nH4 = 4\n"
+            "H1 = 11\nH2 = 12\nH3 = 13\nH4 = 14\n"
             "[Peer]\n"
             "PublicKey = QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=\n"
             "Endpoint = 198.51.100.42:51820\n"
@@ -53,7 +53,7 @@ class WindowsFullTunnelTests(unittest.TestCase):
             "PrivateKey = QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=\n",
             "Endpoint = 198.51.100.42:51820\n",
             "Jc = 3\n", "Jmin = 10\n", "Jmax = 50\n", "S1 = 1\n", "S2 = 2\n",
-            "H1 = 1\n", "H2 = 2\n", "H3 = 3\n", "H4 = 4\n",
+            "H1 = 11\n", "H2 = 12\n", "H3 = 13\n", "H4 = 14\n",
         ):
             self.assertIn(line, adapted)
         self.assertTrue(adapted.endswith("\n"))

@@ -271,6 +271,33 @@ class TransportTests(unittest.TestCase):
             content = self.profile(backend, params)
             cli.validate_downloaded_config(content, self.args.host, backend)
 
+    def test_invalid_awg_numbers_rejected_by_both_sides(self):
+        for params in (srv.generate_awg_params(), srv.generate_awg31_params()):
+            data = self.profile("awg", params)
+            for field, value in (("Jc", "0"), ("Jmin", "1-2"), ("H2", str(params["H1"])),
+                                 ("H3", "100-10"), ("S1", "65536")):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaises(RuntimeError):
+                        srv.validate_awg_params(dict(params, **{field: value}))
+                    bad = data.replace(f"{field} = {params[field]}\n", f"{field} = {value}\n")
+                    with self.assertRaises(RuntimeError):
+                        cli.validate_downloaded_config(bad, self.args.host, "awg")
+        with self.assertRaises(RuntimeError):
+            cli.validate_downloaded_config(data.replace("/32", ""), self.args.host, "awg")
+
+    def test_export_of_corrupt_row_stops_before_output(self):
+        db = Mock()
+        db.execute.return_value.fetchone.return_value = dict(
+            name="alice", ip="10.8.0.3", privkey="A"*43+"=", pubkey="B"*43+"=", admin=0, internet=0.1, blocked=0)
+        with patch.object(srv, "init_db", return_value=db), patch.object(srv, "require_backend", return_value="awg"), \
+                patch.object(srv, "get_implementation", return_value="go"), patch.object(srv, "require_go_components") as go, \
+                patch.object(srv, "derive_public_key", return_value="B"*43+"="), patch.object(srv, "build_client_config") as build:
+            with self.assertRaisesRegex(RuntimeError, "флаг"):
+                srv.cmd_config(SimpleNamespace(name="alice", endpoint=self.args.host))
+            db.close.assert_called_once()
+            go.assert_called_once()
+            build.assert_not_called()
+
     def test_invalid_export_preserves_previous_file(self):
         profile = self.profile("awg", srv.generate_awg31_params())
         for data in ("", "noise\n"+profile, profile+"PublicKey = secret\n", profile[:-4],
