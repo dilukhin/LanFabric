@@ -89,7 +89,7 @@ class TestSavedPort(unittest.TestCase):
     def test_cli_forwards_explicit_options_as_separate_arguments(self):
         args = SimpleNamespace(no_amnezia=False, listen_port=4387, awg_profile="awg31")
         with patch.object(cli, "ensure_sudo_nopasswd"), patch.object(cli, "copy_server_module"), \
-             patch.object(cli, "exec_remote", return_value="") as remote:
+             patch.object(cli, "exec_remote", side_effect=["ok", "absent", ""]) as remote:
             cli.cmd_init(args)
         self.assertEqual(remote.call_args.args[1][-4:], ["--listen-port", "4387", "--awg-profile", "awg31"])
 

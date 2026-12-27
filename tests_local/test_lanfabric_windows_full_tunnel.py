@@ -19,14 +19,14 @@ class WindowsFullTunnelTests(unittest.TestCase):
     def setUp(self):
         self.config = (
             "[Interface]\n"
-            "PrivateKey = PRIVATE-KEY-MUST-NOT-CHANGE\n"
-            "Address = 10.8.0.4/32\n"
+            "PrivateKey = QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=\n"
+            "Address = 10.8.0.4/32\nDNS = 8.8.8.8\n"
             "Jc = 3\nJmin = 10\nJmax = 50\nS1 = 1\nS2 = 2\n"
-            "H1 = 1\nH2 = 2\nH3 = 3\nH4 = 4\n"
+            "H1 = 11\nH2 = 12\nH3 = 13\nH4 = 14\n"
             "[Peer]\n"
-            "PublicKey = PUBLIC-KEY\n"
+            "PublicKey = QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=\n"
             "Endpoint = 198.51.100.42:51820\n"
-            "AllowedIPs = 0.0.0.0/0\n"
+            "AllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n"
         )
 
     def test_exact_full_tunnel_is_adapted(self):
@@ -50,10 +50,10 @@ class WindowsFullTunnelTests(unittest.TestCase):
     def test_sensitive_and_awg_lines_are_preserved(self):
         adapted = cli.adapt_windows_full_tunnel(self.config)
         for line in (
-            "PrivateKey = PRIVATE-KEY-MUST-NOT-CHANGE\n",
+            "PrivateKey = QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=\n",
             "Endpoint = 198.51.100.42:51820\n",
             "Jc = 3\n", "Jmin = 10\n", "Jmax = 50\n", "S1 = 1\n", "S2 = 2\n",
-            "H1 = 1\n", "H2 = 2\n", "H3 = 3\n", "H4 = 4\n",
+            "H1 = 11\n", "H2 = 12\n", "H3 = 13\n", "H4 = 14\n",
         ):
             self.assertIn(line, adapted)
         self.assertTrue(adapted.endswith("\n"))
@@ -64,6 +64,7 @@ class WindowsFullTunnelTests(unittest.TestCase):
             key="test-key", debug=False,
         )
         with tempfile.TemporaryDirectory() as temp_dir, patch.object(cli, "ensure_remote_version_compatible"), \
+                patch.object(cli, "get_remote_backend", return_value="awg"), \
                 patch.object(cli, "exec_remote", return_value=self.config), \
                 patch.object(cli, "ensure_windows_endpoint_route") as route, \
                 patch.object(cli.platform, "system", return_value="Windows"), \
@@ -86,6 +87,7 @@ class WindowsFullTunnelTests(unittest.TestCase):
             key="test-key", debug=False,
         )
         with tempfile.TemporaryDirectory() as temp_dir, patch.object(cli, "ensure_remote_version_compatible"), \
+                patch.object(cli, "get_remote_backend", return_value="awg"), \
                 patch.object(cli, "exec_remote", return_value=self.config), \
                 patch.object(cli, "ensure_windows_endpoint_route") as route, \
                 patch.object(cli.platform, "system", return_value="Linux"), \

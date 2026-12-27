@@ -19,6 +19,9 @@ import re
 import tempfile
 import uuid
 import hashlib
+import base64
+import ipaddress
+import time
 from datetime import datetime, timezone
 from contextlib import contextmanager
 from pathlib import Path
@@ -87,11 +90,26 @@ def require_host(args):
     if not getattr(args, "host", None):
         raise RuntimeError("Для этой команды укажите --host <сервер>")
     
-def build_ssh_cmd(args, use_tty=False, force_no_debug=False):
-    """Формирует базовый список аргументов для SSH."""
+def ssh_options(args):
+    """SSH и SCP работают только с уже проверенным ключом сервера."""
     require_host(args)
-    base = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=5"]
-    if use_tty or getattr(args, "ssh_tty", False):
+    if any(not value or value.startswith("-") or re.search(r"[\s@/\\\x00-\x1f\x7f]", value)
+           for value in (args.user, args.host)) or ":" in args.user:
+        raise RuntimeError("Проверьте имя SSH-пользователя и адрес сервера")
+    if ":" in args.host:
+        try:
+            ipaddress.IPv6Address(args.host.removeprefix("[").removesuffix("]"))
+        except ValueError:
+            raise RuntimeError("Порт и путь не входят в имя сервера") from None
+    return ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=5"]
+
+
+def build_ssh_cmd(args, use_tty=False, force_no_debug=False, clean_output=False):
+    """Формирует базовый список аргументов для SSH."""
+    base = ["ssh", *ssh_options(args)]
+    if clean_output:
+        base.append("-T")
+    elif use_tty or getattr(args, "ssh_tty", False):
         base.append("-t")
     if args.auth == "key":
         key_path = get_key_path(args.key)
@@ -105,16 +123,23 @@ def build_ssh_cmd(args, use_tty=False, force_no_debug=False):
 
 def exec_remote(args, remote_cmd_list, use_tty=False, stream_output=True, force_no_debug=False, timeout=30):
     """Выполняет команду на удалённом сервере с потоковым выводом или захватом stdout."""
-    ssh_cmd = build_ssh_cmd(args, use_tty, force_no_debug=force_no_debug)
-    safe_remote_cmd = " ".join(shlex.quote(str(c)) for c in remote_cmd_list)
-    ssh_cmd.append(safe_remote_cmd)
-
-    if args.debug:
+    clean = not stream_output and not use_tty
+    private = any(script == REMOTE_SCRIPT and action == "config"
+                  for script, action in zip(remote_cmd_list, remote_cmd_list[1:]))
+    if private and not clean:
+        raise RuntimeError("Для получения профиля нужен отдельный поток без терминала")
+    ssh_cmd = build_ssh_cmd(args, use_tty, force_no_debug=force_no_debug or private, clean_output=clean)
+    if timeout is None or timeout <= 0:
+        raise RuntimeError("Требуется положительный срок ожидания SSH")
+    ssh_cmd.append(" ".join(shlex.quote(str(c)) for c in remote_cmd_list))
+    if args.debug and not private:
         log.debug(f"SSH команда: {' '.join(shlex.quote(c) for c in ssh_cmd)}")
 
-    # TTY режим — просто пробрасываем как есть
-    if use_tty or getattr(args, "ssh_tty", False):
-        res = subprocess.run(ssh_cmd)
+    if not clean and (use_tty or getattr(args, "ssh_tty", False)):
+        try:
+            res = subprocess.run(ssh_cmd, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Истёк срок ожидания терминала SSH. Проверьте состояние сервера перед повтором") from None
         if res.returncode != 0:
             raise RuntimeError(f"Ошибка SSH (TTY): код возврата {res.returncode}")
         return ""
@@ -133,11 +158,13 @@ def exec_remote(args, remote_cmd_list, use_tty=False, stream_output=True, force_
                 timeout=timeout
             )
         except subprocess.TimeoutExpired:
-            raise RuntimeError(f"SSH-команда не завершилась за {timeout} секунд: {safe_remote_cmd}")
+            raise RuntimeError(f"SSH-команда не завершилась за {timeout} секунд. Проверьте состояние сервера перед повтором") from None
         captured_output = (res.stdout or "").strip()
         if res.returncode != 0:
             # Частичный stdout может содержать приватный профиль.
             # Диагностика stderr также не должна попасть в полученный .conf.
+            if private:
+                raise RuntimeError(f"Не удалось получить профиль, код SSH {res.returncode}. Проверьте доступ и имя участника")
             detail = (res.stderr or "").strip()
             raise RuntimeError(f"Ошибка SSH: {detail}" if detail else f"Ошибка SSH: код возврата {res.returncode}")
         return captured_output
@@ -157,7 +184,7 @@ def exec_remote(args, remote_cmd_list, use_tty=False, stream_output=True, force_
     output_lines = []
     output_queue = queue.Queue()
     stream_finished = object()
-    wait_timeout = timeout if timeout is not None and timeout > 0 else None
+    deadline = time.monotonic() + max(timeout, 900)
 
     def read_stream():
         try:
@@ -174,7 +201,10 @@ def exec_remote(args, remote_cmd_list, use_tty=False, stream_output=True, force_
     try:
         while True:
             try:
-                item = output_queue.get(timeout=wait_timeout)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("Истёк общий срок ожидания SSH. Проверьте состояние сервера перед повтором")
+                item = output_queue.get(timeout=min(timeout, remaining))
             except queue.Empty:
                 # Даже вышедший родитель может оставить pipe открытым у потомка.
                 # Его код завершения не является основанием ждать бесконечно.
@@ -191,7 +221,7 @@ def exec_remote(args, remote_cmd_list, use_tty=False, stream_output=True, force_
                 print(line)
                 output_lines.append(line)
         try:
-            returncode = process.wait(timeout=wait_timeout)
+            returncode = process.wait(timeout=max(0, min(timeout, deadline - time.monotonic())))
         except subprocess.TimeoutExpired:
             raise RuntimeError(
                 f"SSH-команда не завершилась за {timeout} секунд после закрытия вывода. "
@@ -346,7 +376,13 @@ def run_local_result(cmd_list, debug=False):
     if debug:
         log.debug(f"Локальная команда: {' '.join(shlex.quote(c) for c in cmd_list)}")
     try:
-        res = subprocess.run(cmd_list, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if cmd_list[0] == "scp":
+            try:
+                res = subprocess.run(cmd_list, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("Истёк срок передачи SCP. Серверный модуль не устанавливался") from None
+        else:
+            res = subprocess.run(cmd_list, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         out = decode_local_output(res.stdout, "stdout").strip()
         err = decode_local_output(res.stderr, "stderr").strip()
         return res.returncode, out, err
@@ -387,7 +423,7 @@ def extract_remote_version(output):
             return token
         except RuntimeError:
             continue
-    raise RuntimeError(f"Не удалось определить версию сервера из вывода: {output}")
+    raise RuntimeError("Не удалось определить версию сервера. Проверьте установку")
 
 def get_remote_version(args):
     """Получает версию серверного модуля без отладочного мусора."""
@@ -406,9 +442,19 @@ def try_cleanup_stale_temporary_sudo_trust(args):
     except Exception as e:
         log.warning(f"Не удалось выполнить фоновую очистку временных sudoers LanFabric: {e}")
 
+def reject_downgrade(remote_version):
+    """Не передаёт серверу заведомо более старую версию."""
+    if parse_version(remote_version) > parse_version(__version__):
+        raise VersionMismatchError(
+            f"Сервер {remote_version} новее клиента {__version__}. Понижение версии запрещено.",
+            ["Обновите оба файла LanFabric на компьютере администратора."],
+        )
+
+
 def ensure_remote_version_compatible(args):
     """Запрещает работу с сервером при несовместимых версиях модулей."""
     remote_ver = get_remote_version(args)
+    reject_downgrade(remote_ver)
     state = compare_versions(__version__, remote_ver)
     if state == "equal":
         try_cleanup_stale_temporary_sudo_trust(args)
@@ -439,9 +485,9 @@ def get_remote_backend(args):
         stream_output=False,
         force_no_debug=True
     ).strip()
-    backend = out.splitlines()[-1].strip() if out else ""
+    backend = out
     if backend not in ("wg", "awg"):
-        raise RuntimeError(f"Сервер вернул неизвестный backend: {out}")
+        raise RuntimeError("Сервер вернул неизвестный тип VPN")
     return backend
 
 def _version_at_least(version, minimum):
@@ -526,19 +572,23 @@ finally:
 
 def copy_server_module(args, remote_version=None):
     """Проверяет staged-файл и атомарно устанавливает серверный модуль."""
+    if remote_version is not None:
+        reject_downgrade(remote_version)
     local_path = local_server_module_path()
     local_data = Path(local_path).read_bytes()
     local_sha256 = hashlib.sha256(local_data).hexdigest()
     nonce = uuid.uuid4().hex
     remote_upload = f"/tmp/lanfabric-vsrv-{nonce}.py"
 
-    scp_cmd = ["scp", "-o", "StrictHostKeyChecking=no"]
+    scp_cmd = ["scp", *ssh_options(args)]
     if args.auth == "key":
         scp_cmd.extend(["-i", get_key_path(args.key)])
-    scp_cmd.extend([local_path, f"{args.user}@{args.host}:{remote_upload}"])
-    run_local(scp_cmd, args.debug)
-
+    destination = args.host
+    if ":" in destination and not destination.startswith("["):
+        destination = f"[{destination}]"
+    scp_cmd.extend([local_path, f"{args.user}@{destination}:{remote_upload}"])
     try:
+        run_local(scp_cmd, args.debug)
         _validate_uploaded_server_module(args, remote_upload, local_sha256)
 
         if remote_version and _version_at_least(remote_version, "0.0.18"):
@@ -831,7 +881,12 @@ def setup_temporary_sudo_trust(args, nonce):
     path = f"/etc/sudoers.d/lanfabric-temp-{safe_user}-{nonce}"
     log.info("Настройка временного sudo trust LanFabric")
     write_sudoers_file(args, path, marker, use_tty=True)
-    exec_remote(args, ["sudo", "-n", "true"], stream_output=False)
+    try:
+        exec_remote(args, ["sudo", "-n", "true"], stream_output=False)
+    except (Exception, KeyboardInterrupt):
+        # Внешний блок finally ещё не получил путь созданного файла.
+        cleanup_temporary_sudo_trust(args, path)
+        raise
     return path
 
 
@@ -972,8 +1027,14 @@ def setup_temporary_ssh_trust(args, nonce):
     temp_dir, private_key, public_key = create_temp_keypair(marker)
     original_auth = args.auth
     original_key = args.key
-    key_line = read_public_key_line(public_key, marker)
-    client_ip = add_temporary_authorized_key_line(args, key_line)
+    try:
+        key_line = read_public_key_line(public_key, marker)
+        client_ip = add_temporary_authorized_key_line(args, key_line)
+    except (Exception, KeyboardInterrupt):
+        # При обрыве связи наличие удалённой записи неизвестно.
+        delete_temp_keypair(temp_dir)
+        log.warning("Проверьте наличие временной записи SSH на сервере перед повтором")
+        raise
     if client_ip:
         log.info(f"IP клиента по данным SSH-сервера: {client_ip}")
     else:
@@ -1041,25 +1102,16 @@ def temporary_password_session_if_needed(args):
 
 
 def ensure_sudo_nopasswd(args):
-    """Проверяет sudo без пароля или выполняет явную разовую настройку через TTY."""
+    """Проверяет уже предоставленные права без изменения постоянного доверия."""
     log.info("Проверка прав sudo...")
     try:
         exec_remote(args, ["sudo", "-n", "true"], stream_output=False, timeout=10)
-        log.info("Доступ к sudo без пароля подтверждён.")
-        return
-    except RuntimeError:
-        pass
-
-    log.warning("Требуется пароль sudo. Будет выполнена настройка sudoers через интерактивный TTY")
-    marker = "# " + lanfabric_marker("lanfabric-trust-sudo", args, uuid.uuid4().hex[:12])
-    try:
-        write_sudoers_file(args, "/etc/sudoers.d/vpn-admin", marker, use_tty=True)
-        exec_remote(args, ["sudo", "-n", "true"], stream_output=False, timeout=10)
-        log.info("Настройка sudoers завершена. Пароль sudo больше не потребуется.")
-    except RuntimeError as e:
-        log.error(f"Не удалось настроить sudo автоматически: {e}")
-        log.info("Включён режим интерактивного ввода пароля (--tty) для текущей сессии.")
-        args.ssh_tty = True
+    except RuntimeError as error:
+        raise RuntimeError(
+            "Не удалось подтвердить sudo без пароля. Проверьте SSH и права администратора. "
+            "Команда init не выдаёт постоянных прав."
+        ) from error
+    log.info("Доступ к sudo без пароля подтверждён.")
 
 
 def cmd_trust(args):
@@ -1117,24 +1169,18 @@ def cmd_init(args):
     except Exception as e:
         raise RuntimeError(f"Не удалось подключиться: {e}")
         
-    # Автоматическая настройка прав до выполнения системных команд
+    # Ошибка проверки не даёт разрешения изменить sudoers.
     ensure_sudo_nopasswd(args)
         
-    need_copy = True
-    remote_ver = None
-    try:
-        # Получаем версию из серверного модуля через его встроенный --version
-        out = exec_remote(args, ["sudo", "python3", REMOTE_SCRIPT, "--version"], stream_output=False, force_no_debug=True)
-        remote_ver = extract_remote_version(out) if out else None
-        if remote_ver == __version__:
-            log.info(f"Версия серверного модуля совпадает ({__version__}). Копирование не требуется.")
-            need_copy = False
-        elif remote_ver:
-            log.warning(f"На сервере версия {remote_ver}, ожидается {__version__}. Будет замена.")
-    except RuntimeError:
-        pass  # Файл или модуль не найден — продолжим установку
-        
-    if need_copy:
+    # Сбой чтения версии не разрешает заменять существующий каталог.
+    probe = "import os; print('exists' if 'vpn-admin' in os.listdir('/opt') else 'absent')"
+    state = exec_remote(args, ["python3", "-c", probe], stream_output=False, force_no_debug=True)
+    if state not in ("exists", "absent"):
+        raise RuntimeError("Не удалось проверить наличие каталога LanFabric. Установка остановлена")
+    remote_ver = get_remote_version(args) if state == "exists" else None
+    if remote_ver == __version__:
+        log.info(f"Версия серверного модуля совпадает ({__version__}). Копирование не требуется.")
+    else:
         log.info("Подготовка директорий и копирование серверного модуля")
         copy_server_module(args, remote_version=remote_ver)
     
@@ -1148,7 +1194,7 @@ def cmd_init(args):
         init_cmd.extend(["--listen-port", str(port)])
     if profile is not None:
         init_cmd.extend(["--awg-profile", profile])
-    exec_remote(args, init_cmd)
+    exec_remote(args, init_cmd, timeout=900)
     log.info("Среда успешно создана и проверена")
 
 def cmd_patch(args):
@@ -1157,8 +1203,9 @@ def cmd_patch(args):
     try:
         remote_ver = get_remote_version(args)
     except RuntimeError as e:
-        raise RuntimeError(f"Не удалось получить версию сервера. Выполните init: {e}")
+        raise RuntimeError(f"Не удалось получить версию сервера. Проверьте доступ и состояние установки: {e}")
 
+    reject_downgrade(remote_ver)
     state = compare_versions(__version__, remote_ver)
     if state == "equal" and not (getattr(args, "reinstall", False) or getattr(args, "components", False)):
         log.info(f"Версии уже совпадают: {__version__}. Patch не требуется")
@@ -1558,7 +1605,8 @@ def adapt_windows_full_tunnel(content):
 def private_config_target(name):
     """Не допускает пути, управляющие символы и специальные имена Windows."""
     if (
-        not name or name in (".", "..") or name.endswith((" ", "."))
+        not isinstance(name, str) or not name or len(name.encode("utf-8")) > 220
+        or name in (".", "..") or name.endswith((" ", "."))
         or re.search(r'[\\/:<>"|?*\x00-\x1f\x7f]', name)
         or re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", name)
     ):
@@ -1566,17 +1614,146 @@ def private_config_target(name):
     return f"{name}.conf"
 
 
+def check_exported_awg_numbers(interface, modern):
+    """Проверяет границы и совместимость чисел по правилам серверного профиля."""
+    headers = ("H1", "H2", "H3", "H4")
+    timers = ("RekeyAfterTime", "RekeyTimeout", "RejectAfterTime", "KeepaliveTimeout",
+              "MaxHandshakeAttempts", "ContentPaddingAddition")
+    sizes = ("S1", "S2", "S3", "S4") if modern else ("S1", "S2")
+    bounds = {}
+    for key in ("Jc", "Jmin", "Jmax") + sizes + headers + (timers if modern else ()):
+        match = re.fullmatch(r"([0-9]{1,10})(?:-([0-9]{1,10}))?", interface[key])
+        if not match or (match[2] is not None and (not modern or key not in headers + timers)):
+            raise ValueError
+        low, high = int(match[1]), int(match[2] or match[1])
+        maximum = 4294967295 if key in headers else 65535
+        if not low <= high <= maximum:
+            raise ValueError
+        bounds[key] = (low, high)
+    if bounds["Jc"][0] == 0 or bounds["Jmin"] > bounds["Jmax"]:
+        raise ValueError
+    intervals = sorted(bounds[key] for key in headers)
+    if any(left[1] >= right[0] for left, right in zip(intervals, intervals[1:])):
+        raise ValueError
+    if modern:
+        if any(bounds[key][0] < 12 for key in sizes):
+            raise ValueError
+        if any(interface[key] not in ("on", "off") for key in ("RandomTrailers", "DisableCookies")):
+            raise ValueError
+    elif (bounds["Jmin"] == bounds["Jmax"] or bounds["Jmax"][0] > 1280 or bounds["Jc"][0] > 128
+          or bounds["S1"][0] > 1132 or bounds["S2"][0] > 1188 or bounds["S1"][0] + 56 == bounds["S2"][0]
+          or intervals[0][0] < 5 or intervals[-1][1] > 2147483647):
+        raise ValueError
+
+
+def validate_downloaded_config(content, host, backend):
+    """Проверяет структуру штатного экспорта до адаптации Windows и записи."""
+    sections = {}
+    current = None
+    try:
+        for line in content.splitlines():
+            if not line.strip():
+                continue
+            if line in ("[Interface]", "[Peer]") and line not in sections:
+                current = sections[line] = {}
+                continue
+            key, sep, value = line.partition(" = ")
+            if current is None or not sep or not value or key in current:
+                raise ValueError
+            current[key] = value
+        if list(sections) != ["[Interface]", "[Peer]"]:
+            raise ValueError
+        interface, peer = sections.values()
+        if peer.keys() != {"PublicKey", "Endpoint", "AllowedIPs", "PersistentKeepalive"}:
+            raise ValueError
+        endpoint, separator, port = peer["Endpoint"].rpartition(":")
+        if not separator or endpoint != host or not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+            raise ValueError
+        if peer["AllowedIPs"] not in ("10.8.0.0/24", "0.0.0.0/0") or peer["PersistentKeepalive"] != "25":
+            raise ValueError
+        address = ipaddress.IPv4Interface(interface["Address"])
+        if (str(address) != interface["Address"] or address.network.prefixlen != 32
+                or address.ip not in ipaddress.IPv4Network("10.8.0.0/24")
+                or not 2 <= address.ip.packed[-1] <= 254 or interface["DNS"] != "8.8.8.8"):
+            raise ValueError
+        legacy = {"Jc", "Jmin", "Jmax", "S1", "S2", "H1", "H2", "H3", "H4"}
+        modern = legacy | {"S3", "S4", "HeaderProtectionKey", "RekeyAfterTime", "RekeyTimeout",
+                           "RejectAfterTime", "KeepaliveTimeout", "MaxHandshakeAttempts",
+                           "ContentPaddingAddition", "RandomTrailers", "DisableCookies"}
+        extra = interface.keys() - {"PrivateKey", "Address", "DNS"}
+        if not ((backend == "awg" and extra in (legacy, modern)) or (backend == "wg" and not extra)):
+            raise ValueError
+        if backend == "awg":
+            check_exported_awg_numbers(interface, extra == modern)
+        keys = [interface["PrivateKey"], peer["PublicKey"]]
+        if "HeaderProtectionKey" in interface:
+            keys.append(interface["HeaderProtectionKey"])
+        for value in keys:
+            raw = base64.b64decode(value, validate=True)
+            if len(raw) != 32 or not any(raw) or base64.b64encode(raw).decode("ascii") != value:
+                raise ValueError
+    except (ValueError, KeyError):
+        raise RuntimeError("Неполный или некорректный профиль. Проверьте сервер командой health") from None
+
+
+def windows_private_file(directory):
+    """Создаёт новый файл сразу с закрытым списком доступа владельца и SYSTEM."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes as w
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("length", w.DWORD), ("descriptor", w.LPVOID), ("inherit", w.BOOL)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [w.LPCWSTR, w.DWORD, ctypes.POINTER(w.LPVOID), w.LPVOID]
+    convert.restype = w.BOOL
+    create = kernel.CreateFileW
+    create.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.POINTER(SecurityAttributes), w.DWORD, w.DWORD, w.HANDLE]
+    create.restype = w.HANDLE
+    kernel.LocalFree.argtypes = [w.LPVOID]
+    kernel.LocalFree.restype = w.LPVOID
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    volume = kernel.GetVolumeInformationByHandleW
+    volume.argtypes = [w.HANDLE, w.LPWSTR, w.DWORD, w.LPVOID, w.LPVOID, ctypes.POINTER(w.DWORD), w.LPWSTR, w.DWORD]
+    volume.restype = w.BOOL
+    path = os.path.join(directory, ".lanfabric-config-" + uuid.uuid4().hex)
+    descriptor = w.LPVOID()
+    # Защищённая DACL исключает наследование разрешений общего каталога.
+    if not convert("D:P(A;;FA;;;OW)(A;;FA;;;SY)", 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attrs = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
+        # GENERIC_READ | GENERIC_WRITE, без совместного доступа, CREATE_NEW.
+        handle = create(path, 0xC0000000, 0, ctypes.byref(attrs), 1, 0x80, None)
+        if handle == w.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.LocalFree(descriptor)
+    try:
+        flags = w.DWORD()
+        if not volume(handle, None, 0, None, None, ctypes.byref(flags), None, 0) or not flags.value & 8:
+            raise RuntimeError("Для профиля нужен локальный диск Windows с поддержкой списков доступа")
+        return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY), path
+    except BaseException:
+        kernel.CloseHandle(handle)
+        os.unlink(path)
+        raise
+
+
 def save_private_config(path, content):
     """Записывает профиль во временный файл и атомарно заменяет конечный."""
     if os.path.islink(path):
         raise RuntimeError("Файл конфигурации является ссылкой; выберите обычный файл")
     directory = os.path.dirname(os.path.abspath(path))
-    fd, temporary = tempfile.mkstemp(prefix=".lanfabric-config-", dir=directory)
+    if os.name == "nt":
+        fd, temporary = windows_private_file(directory)
+    else:
+        fd, temporary = tempfile.mkstemp(prefix=".lanfabric-config-", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
-            # mkstemp на POSIX создаёт 0600 до записи первого байта.
-            # Windows наследует права каталога; chmod не заменяет проверку ACL.
-            os.chmod(temporary, 0o600)
             out.write(content)
             if not content.endswith("\n"):
                 out.write("\n")
@@ -1600,7 +1777,8 @@ def cmd_config(args):
         # Для конфига нужен чистый stdout: без потоковой печати и без ssh -v даже при --debug.
         content = exec_remote(args, remote_cmd, stream_output=False, force_no_debug=True)
         if not content.strip():
-            raise RuntimeError("сервер вернул пустой конфиг")
+            raise RuntimeError("Сервер вернул пустой профиль")
+        validate_downloaded_config(content, args.host, get_remote_backend(args))
         full_tunnel = is_ipv4_full_tunnel(content)
         local_content = content
         if platform.system() == "Windows" and full_tunnel:
@@ -1639,7 +1817,7 @@ def cmd_config(args):
         ])
         add_advice(*advice)
     except RuntimeError as e:
-        raise RuntimeError(f"Не удалось скачать конфиг. Проверьте имя учётки: {e}")
+        raise RuntimeError(f"Не удалось скачать конфиг. {e}") from None
 
 def cmd_forward(args):
     """Проброс команд управления на серверный модуль."""
@@ -1782,6 +1960,8 @@ def main():
         sys.exit(0)
         
     try:
+        if args.command in ("config", "add", "delete"):
+            private_config_target(args.name)
         with temporary_password_session_if_needed(args):
             if args.command == "init":
                 cmd_init(args)
@@ -1811,7 +1991,7 @@ def main():
         log.error(str(e))
         if not ADVICE_LINES:
             add_advice(
-                "Проверьте доступность сервера и SSH-доступ.",
+                "Проверьте доступ и сверьте отпечаток ключа сервера у провайдера перед первым входом по SSH.",
                 "Проверьте наличие sudo без пароля или используйте --tty.",
                 "Если проблема связана с backend AmneziaWG, используйте init --no-amnezia только при явном выборе WireGuard."
             )
