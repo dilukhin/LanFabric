@@ -331,14 +331,13 @@ class TestSshCommandConstruction(unittest.TestCase):
         self.assertNotIn("-i", cmd)
 
     def test_build_ssh_cmd_contains_strict_host_key_checking(self):
-        """Security risk: StrictHostKeyChecking=no отключает проверку host key."""
-        args = make_args(auth="key", key="~/.ssh/id_test")
-        with patch.object(cli.os.path, "isfile", return_value=True):
-            cmd = cli.build_ssh_cmd(args)
-        self.assertTrue(
-            any("StrictHostKeyChecking=no" in part for part in cmd),
-            "build_ssh_cmd использует StrictHostKeyChecking=no"
-        )
+        for auth in ("password", "key"):
+            args = make_args(auth=auth, key="~/.ssh/id_test")
+            with patch.object(cli.os.path, "isfile", return_value=True):
+                cmd = cli.build_ssh_cmd(args)
+            self.assertIn("StrictHostKeyChecking=yes", cmd)
+            self.assertNotIn("StrictHostKeyChecking=no", cmd)
+            self.assertIn("UpdateHostKeys=no", cmd)
 
     def test_build_ssh_cmd_requires_host(self):
         args = make_args(host=None)

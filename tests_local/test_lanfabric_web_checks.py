@@ -174,3 +174,95 @@ class RecoveryTests(unittest.TestCase):
                                ("awg show wg0 allowed-ips", "blocked 10.8.0.3/32")):
                 with patch.dict(outputs, {cmd: value}):
                     self.assertTrue(srv.runtime_readiness_errors(snapshot))
+
+
+class TransportTests(unittest.TestCase):
+    def setUp(self):
+        self.args = SimpleNamespace(host="198.51.100.42", user="donpedro", name="alice",
+                                    auth="password", debug=True, key=None, ssh_tty=True)
+
+    def test_scp_and_ssh_check_server_even_with_password(self):
+        for auth in ("key", "password"):
+            self.args.auth = auth
+            self.args.key = __file__
+            with patch.object(cli, "run_local", side_effect=RuntimeError("отказ")) as scp, \
+                    patch.object(cli, "exec_remote") as cleanup, patch.object(cli, "_validate_uploaded_server_module") as install:
+                with self.assertRaises(RuntimeError):
+                    cli.copy_server_module(self.args, "0.0.18")
+                for command in (scp.call_args.args[0], cli.build_ssh_cmd(self.args)):
+                    self.assertIn("StrictHostKeyChecking=yes", command)
+                    self.assertIn("UpdateHostKeys=no", command)
+                    self.assertNotIn("StrictHostKeyChecking=no", command)
+                install.assert_not_called()
+                self.assertEqual(cleanup.call_args.args[1][:2], ["rm", "-f"])
+
+    def test_bad_destination_does_not_start_ssh(self):
+        for host in ("", "-option", "foo bar", "foo@bar", "host:path", "a\nb"):
+            self.args.host = host
+            with self.assertRaises(RuntimeError):
+                cli.build_ssh_cmd(self.args)
+
+    def test_no_terminal_or_debug_for_export_and_no_output_on_failure(self):
+        result = SimpleNamespace(returncode=255, stdout="secret-out", stderr="secret-err")
+        with patch.object(cli.subprocess, "run", return_value=result) as run, patch.object(cli.log, "debug") as log:
+            with self.assertRaises(RuntimeError) as caught:
+                cli.exec_remote(self.args, ["sudo", "python3", cli.REMOTE_SCRIPT, "config", "alice"], stream_output=False)
+            argv = run.call_args.args[0]
+            self.assertIn("-T", argv)
+            self.assertNotIn("-t", argv)
+            self.assertNotIn("-v", argv)
+            self.assertNotIn("secret", str(caught.exception))
+            self.assertEqual(run.call_args.kwargs["stderr"], subprocess.PIPE)
+            log.assert_not_called()
+
+    def test_terminal_and_scp_timeout(self):
+        with patch.object(cli.subprocess, "run", side_effect=subprocess.TimeoutExpired("test", 1)) as run:
+            with self.assertRaisesRegex(RuntimeError, "SSH"):
+                cli.exec_remote(self.args, ["true"], timeout=7)
+            self.assertEqual(run.call_args.kwargs["timeout"], 7)
+            with self.assertRaisesRegex(RuntimeError, "SCP"):
+                cli.run_local(["scp", "test"])
+            self.assertEqual(run.call_args.kwargs["timeout"], 120)
+
+    def profile(self, backend, params=None):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(srv, "WG_DIR", tmp), \
+                patch.object(srv, "require_backend", return_value=backend), \
+                patch.object(srv, "read_awg_params_file", return_value=params), \
+                patch.object(srv, "read_listen_port", return_value=4387):
+            (Path(tmp) / "wg0.public").write_text(srv.base64.b64encode(b"a"*32).decode())
+            row = dict(ip="10.8.0.3", internet=0, privkey=srv.base64.b64encode(b"b"*32).decode())
+            return srv.build_client_config(row, self.args.host)
+
+    def test_own_export_round_trip(self):
+        for backend, params in (("wg", None), ("awg", srv.generate_awg_params()), ("awg", srv.generate_awg31_params())):
+            content = self.profile(backend, params)
+            cli.validate_downloaded_config(content, self.args.host, backend)
+
+    def test_invalid_export_preserves_previous_file(self):
+        profile = self.profile("awg", srv.generate_awg31_params())
+        for data in ("", "noise\n"+profile, profile+"PublicKey = secret\n", profile[:-4],
+                     profile.replace("S3 = ", "Unknown = "), profile.replace(":4387", ":65536"),
+                     profile.replace("10.8.0.0/24", "10.8.0.0/23"), self.profile("wg")):
+            with patch.object(cli, "ensure_remote_version_compatible"), patch.object(cli, "get_remote_backend", return_value="awg"), \
+                    patch.object(cli, "exec_remote", return_value=data), patch.object(cli, "save_private_config") as save:
+                with self.assertRaises(RuntimeError) as caught:
+                    cli.cmd_config(self.args)
+                save.assert_not_called()
+                self.assertNotIn("secret", str(caught.exception))
+                self.assertNotIn("PrivateKey", str(caught.exception))
+
+    def test_windows_acl_or_posix_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "alice.conf"
+            cli.save_private_config(path, "sample")
+            if os.name == "nt":
+                # Проверяем результат после атомарной замены независимо от кода записи.
+                result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    "$a=Get-Acl -LiteralPath 'alice.conf'; if (!$a.AreAccessRulesProtected) {exit 2}; "
+                    "$r=$a.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]); "
+                    "if ($r.Count -ne 2) {exit 3}; foreach ($i in $r) {"
+                    "if ($i.IsInherited -or $i.IdentityReference.Value -notin @('S-1-3-4','S-1-5-18')) {exit 4}}"],
+                    cwd=tmp, timeout=30, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            else:
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
